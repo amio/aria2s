@@ -47,7 +47,7 @@ type ReconcileInput struct {
 	Mode           ReconcileMode
 	SavedBlock     *aria2.SessionBlock
 	SavedDuplicate bool
-	ExpectedGID    string
+	ExpectedGID    string // live completion hook, bound to its original execution
 }
 
 type ReconcileResult struct {
@@ -60,6 +60,8 @@ type liveEnvironment struct {
 	current state.State
 }
 
+var errCompletionPending = errors.New("native completion is not yet observable")
+
 func (app *App) ReconcileJob(ctx context.Context, jobID string, input ReconcileInput) (ReconcileResult, error) {
 	repository := jobs.New(app.options.Paths.StateDir)
 	unlock, err := repository.Lock(ctx, jobID)
@@ -68,11 +70,19 @@ func (app *App) ReconcileJob(ctx context.Context, jobID string, input ReconcileI
 	}
 	defer unlock()
 	job, token, err := repository.Load(jobID)
+	completionHook := input.ExpectedGID != ""
+	if completionHook && errors.Is(err, os.ErrNotExist) {
+		return ReconcileResult{}, nil // removed after the hook resolved the JobID
+	}
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	if input.ExpectedGID != "" && (job.Execution == nil || job.Execution.GID != input.ExpectedGID) {
-		return ReconcileResult{}, nil // stale hook
+	if completionHook {
+		matches := job.Execution != nil && job.Execution.GID == input.ExpectedGID
+		prepared := job.Execution == nil && job.Payload.Location == jobs.PayloadStaging && job.Payload.FinalRoot != ""
+		if job.Removed || (!matches && !prepared) {
+			return ReconcileResult{}, nil // stale hook
+		}
 	}
 	if err := ensureExecutionBindingUnique(repository, job, token); err != nil {
 		return ReconcileResult{}, err
@@ -87,7 +97,7 @@ func (app *App) ReconcileJob(ctx context.Context, jobID string, input ReconcileI
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	return app.reconcileLiveLocked(ctx, repository, env, job, token)
+	return app.reconcileLiveLocked(ctx, repository, env, job, token, completionHook)
 }
 
 func (app *App) liveEnvironment() (liveEnvironment, error) {
@@ -102,7 +112,7 @@ func (app *App) liveEnvironment() (liveEnvironment, error) {
 	return liveEnvironment{rpc: rpc, current: current}, nil
 }
 
-func (app *App) reconcileLiveLocked(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token) (ReconcileResult, error) {
+func (app *App) reconcileLiveLocked(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token, completionHook bool) (ReconcileResult, error) {
 	if job.Removed {
 		return app.reconcileRemovedLive(ctx, repository, env, job, token)
 	}
@@ -129,10 +139,10 @@ func (app *App) reconcileLiveLocked(ctx context.Context, repository *jobs.Reposi
 	if job.Payload.Location == jobs.PayloadPublished {
 		return app.reconcilePublishedLive(ctx, repository, env, job, token, scope)
 	}
-	return app.reconcileStagedLive(ctx, repository, env, job, token, scope)
+	return app.reconcileStagedLive(ctx, repository, env, job, token, scope, completionHook)
 }
 
-func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token, scope jobs.StorageScope) (ReconcileResult, error) {
+func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token, scope jobs.StorageScope, completionHook bool) (ReconcileResult, error) {
 	workDir := jobs.WorkDir(scope, job.ID)
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		return ReconcileResult{}, err
@@ -158,6 +168,9 @@ func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Reposi
 			return ReconcileResult{}, persistIssue(repository, job, token, "ManagedIdentityConflict", err)
 		}
 		if native.Status == "error" || native.Status == "removed" {
+			if completionHook {
+				return ReconcileResult{}, nil
+			}
 			if err := detachManagedNative(ctx, env.rpc, env.current, gid); err != nil {
 				return ReconcileResult{}, err
 			}
@@ -166,7 +179,7 @@ func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Reposi
 			if saveErr != nil {
 				return ReconcileResult{}, saveErr
 			}
-			return app.reconcileStagedLive(ctx, repository, env, job, next, scope)
+			return app.reconcileStagedLive(ctx, repository, env, job, next, scope, false)
 		}
 		if descriptor, promoted, err := completedDescriptor(workDir, native); err != nil {
 			return ReconcileResult{}, err
@@ -176,6 +189,9 @@ func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Reposi
 		if transferComplete(native) {
 			return app.prepareAndPublish(ctx, repository, env, job, token, scope, native)
 		}
+		if completionHook {
+			return ReconcileResult{}, errCompletionPending
+		}
 		if err := convergeActivity(ctx, env, gid, native.Status, job.ActivityIntent); err != nil {
 			return ReconcileResult{}, err
 		}
@@ -183,6 +199,9 @@ func (app *App) reconcileStagedLive(ctx context.Context, repository *jobs.Reposi
 	}
 	if !aria2.IsNotFound(statusErr) {
 		return ReconcileResult{}, statusErr
+	}
+	if completionHook {
+		return ReconcileResult{}, nil
 	}
 	// A previous definite/unknown Add failure is authoritatively absent. Retire
 	// that attempt and allocate a fresh execution before retrying.
@@ -235,7 +254,7 @@ func (app *App) promoteDescriptor(ctx context.Context, repository *jobs.Reposito
 	if err != nil {
 		return ReconcileResult{}, err
 	}
-	return app.reconcileStagedLive(ctx, repository, env, job, token, scope)
+	return app.reconcileStagedLive(ctx, repository, env, job, token, scope, false)
 }
 
 func (app *App) prepareAndPublish(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token, scope jobs.StorageScope, native aria2.LifecycleStatus) (ReconcileResult, error) {
@@ -617,7 +636,7 @@ func (app *App) RetryManaged(ctx context.Context, jobID string) error {
 	if err != nil {
 		return err
 	}
-	result, err := app.reconcileLiveLocked(ctx, repository, env, job, token)
+	result, err := app.reconcileLiveLocked(ctx, repository, env, job, token, false)
 	return reconcileCommandError(result, err)
 }
 
@@ -779,8 +798,25 @@ func (app *App) ManagedHook(ctx context.Context, _ string, gid string) error {
 	if len(matches) != 1 {
 		return errors.New("ManagedIdentityConflict: execution GID is bound by multiple manifests")
 	}
-	result, err := app.ReconcileJob(ctx, matches[0], ReconcileInput{Mode: ReconcileLive, ExpectedGID: gid})
-	return reconcileCommandError(result, err)
+	// aria2 may invoke the hook before the completion state is visible or
+	// while its RPC loop is busy flushing the transfer to disk.
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	var errReconcile error
+	for _, delay := range []time.Duration{0, 250 * time.Millisecond, time.Second, 3 * time.Second} {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		result, err := app.ReconcileJob(ctx, matches[0], ReconcileInput{Mode: ReconcileLive, ExpectedGID: gid})
+		if !errors.Is(err, errCompletionPending) && !errors.Is(err, context.DeadlineExceeded) &&
+			!errors.Is(err, aria2.ErrTransportUnavailable) && !errors.Is(err, aria2.ErrOutcomeUnknown) {
+			return reconcileCommandError(result, err)
+		}
+		errReconcile = err
+	}
+	return errReconcile
 }
 
 func reconcileCommandError(result ReconcileResult, err error) error {
@@ -885,19 +921,22 @@ func managedTransferOptions(job jobs.Job, dir, input string, fact StartupFact) a
 		options.CheckIntegrity = &off
 		options.ForceSave = &off
 		options.RemoveControlFile = &on
-	} else if fact.Torrent && !fact.WorkEmpty && !fact.HasControl {
-		// Missing control state requires piece verification; allocated bytes
-		// may be full-length without containing any downloaded pieces.
-		options.CheckIntegrity = &on
+	} else if fact.Torrent && !metadata {
+		// Only the final execution may keep seeding; it inherits the user's
+		// seed limits. A staging execution may finish before its hook observes it.
+		noSeeding := 0
+		options.SeedTime = &noSeeding
+		if !fact.WorkEmpty && !fact.HasControl {
+			// Allocated bytes are not proof of downloaded pieces.
+			options.CheckIntegrity = &on
+		}
 	}
 	return options
 }
 
 func transferComplete(native aria2.LifecycleStatus) bool {
-	if native.InfoHash != "" {
-		return native.Status == "active" && native.Seeder && native.CompletedLength == native.TotalLength
-	}
-	return native.Status == "complete" && native.CompletedLength == native.TotalLength
+	return native.CompletedLength == native.TotalLength &&
+		(native.Status == "complete" || (native.InfoHash != "" && native.Status == "active" && native.Seeder))
 }
 
 func checkpointAndClearIssue(ctx context.Context, repository *jobs.Repository, env liveEnvironment, job jobs.Job, token jobs.Token) (ReconcileResult, error) {
@@ -1273,7 +1312,7 @@ func completedDescriptor(workDir string, native aria2.LifecycleStatus) ([]byte, 
 		}
 		return data, true, err
 	}
-	if native.Status != "complete" || len(native.Files) != 1 {
+	if native.InfoHash != "" || native.Status != "complete" || len(native.Files) != 1 {
 		return nil, false, nil
 	}
 	relative, err := filepath.Rel(workDir, native.Files[0].Path)

@@ -30,6 +30,8 @@ type reconcilerRPC struct {
 	removeCalls  []string
 	torrentFiles []aria2.DownloadFile
 	torrentErr   error
+	statusErr    error
+	forceErr     error
 	saveCalls    int
 	saveErr      error
 }
@@ -203,6 +205,21 @@ func TestMetadataDescriptorMayBePendingUntilNativeCompletion(t *testing.T) {
 }
 
 func TestTransferPublicationAndFinalSeedUseDifferentExecutionGIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+	}{
+		{name: "legacy staging seed with lost detach response", status: "active"},
+		{name: "finished staging torrent with transient status timeout", status: "complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTransferPublicationAndFinalSeed(t, tc.status)
+		})
+	}
+}
+
+func testTransferPublicationAndFinalSeed(t *testing.T, status string) {
+	t.Helper()
 	application, repository, rpc, target := newReconcilerTestApp(t)
 	targetFact, _ := publication.InspectTarget(target)
 	scope, _ := ensureStorageScope(repository, targetFact)
@@ -223,10 +240,20 @@ func TestTransferPublicationAndFinalSeedUseDifferentExecutionGIDs(t *testing.T) 
 	if err := repository.WriteMetainfo(jobID, metainfo); err != nil {
 		t.Fatal(err)
 	}
-	rpc.statuses[transferGID] = aria2.LifecycleStatus{GID: transferGID, Status: "active", Dir: workDir, InfoHash: "0123456789012345678901234567890123456789", Seeder: true, CompletedLength: 1, TotalLength: 1, Files: []aria2.DownloadFile{{Path: payload, Length: 1, CompletedLength: 1}}}
+	rpc.statuses[transferGID] = aria2.LifecycleStatus{GID: transferGID, Status: status, Dir: workDir, InfoHash: "0123456789012345678901234567890123456789", Seeder: status == "active", CompletedLength: 1, TotalLength: 1, Files: []aria2.DownloadFile{{Path: payload, Length: 1, CompletedLength: 1}}}
 	rpc.torrentFiles = []aria2.DownloadFile{{Path: filepath.Join(target, "x"), Length: 1, CompletedLength: 1}}
-	if _, err := application.ReconcileJob(context.Background(), jobID, ReconcileInput{Mode: ReconcileLive}); err != nil {
+	var wantForce []string
+	if status == "active" {
+		rpc.forceErr = &aria2.OutcomeUnknownError{Method: "aria2.forceRemove", Cause: context.DeadlineExceeded}
+		wantForce = []string{transferGID}
+	} else {
+		rpc.statusErr = context.DeadlineExceeded
+	}
+	if err := application.ManagedHook(context.Background(), "on-bt-download-complete", transferGID); err != nil {
 		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(rpc.forceCalls, wantForce) || !reflect.DeepEqual(rpc.removeCalls, []string{transferGID}) {
+		t.Fatalf("staged detach calls: force=%v, clear=%v", rpc.forceCalls, rpc.removeCalls)
 	}
 	loaded, _, _ := repository.Load(jobID)
 	if loaded.Payload.Location != jobs.PayloadPublished || loaded.Execution == nil || loaded.Execution.GID == transferGID {
@@ -253,6 +280,9 @@ func TestTransferPublicationAndFinalSeedUseDifferentExecutionGIDs(t *testing.T) 
 		"bt-seed-unverified": "true", "check-integrity": "false",
 		"force-save": "false", "remove-control-file": "true",
 	})
+	if _, set := startup.StartupBlock.Option("seed-time"); set {
+		t.Fatal("final seed overrides the user's seed time")
+	}
 }
 
 func TestPublicationAutoSuffixesObservedConflict(t *testing.T) {
@@ -445,6 +475,11 @@ func (rpc *reconcilerRPC) observePersistedBinding(gid string) {
 	}
 }
 func (rpc *reconcilerRPC) LifecycleStatus(_ context.Context, _ state.State, gid string) (aria2.LifecycleStatus, error) {
+	if rpc.statusErr != nil {
+		err := rpc.statusErr
+		rpc.statusErr = nil
+		return aria2.LifecycleStatus{}, err
+	}
 	status, ok := rpc.statuses[gid]
 	if !ok {
 		return aria2.LifecycleStatus{}, &aria2.RPCError{Method: "aria2.tellStatus", Code: 1, Message: "not found"}
@@ -470,7 +505,7 @@ func (rpc *reconcilerRPC) ForceRemove(_ context.Context, _ state.State, gid stri
 	status := rpc.statuses[gid]
 	status.Status = "removed"
 	rpc.statuses[gid] = status
-	return nil
+	return rpc.forceErr
 }
 func (rpc *reconcilerRPC) RemoveDownloadResult(_ context.Context, _ state.State, gid string) error {
 	rpc.removeCalls = append(rpc.removeCalls, gid)

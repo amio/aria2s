@@ -81,6 +81,7 @@ func TestAddURIRejectsUnsupportedSchemes(t *testing.T) {
 
 func TestAddOptionsShareRPCAndSessionEncoding(t *testing.T) {
 	on, off := true, false
+	noSeeding := 0
 	for _, test := range []struct {
 		name string
 		opts aria2.AddOptions
@@ -91,6 +92,8 @@ func TestAddOptionsShareRPCAndSessionEncoding(t *testing.T) {
 			want: map[string]string{"dir": "/data", "pause": "false", "bt-metadata-only": "true", "bt-save-metadata": "true"}},
 		{name: "seed", opts: aria2.AddOptions{SeedUnverified: &on, CheckIntegrity: &off, ForceSave: &off, RemoveControlFile: &on},
 			want: map[string]string{"bt-seed-unverified": "true", "check-integrity": "false", "force-save": "false", "remove-control-file": "true"}},
+		{name: "staging torrent", opts: aria2.AddOptions{SeedTime: &noSeeding},
+			want: map[string]string{"seed-time": "0"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var got map[string]string

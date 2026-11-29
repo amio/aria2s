@@ -82,6 +82,7 @@ func TestStartupReconstructionSharesLiveTransferPolicy(t *testing.T) {
 				want["bt-metadata-only"], want["bt-save-metadata"] = "true", "true"
 			}
 			if test.metainfo {
+				want["seed-time"] = "0"
 				if block.URI != repository.MetainfoPath(job.ID) {
 					t.Fatalf("retained torrent input = %q", block.URI)
 				}
@@ -136,6 +137,7 @@ func TestStartupSavedOptionsPreserveTuningAndOverrideManagedPolicy(t *testing.T)
 				{Key: "bt-save-metadata", Value: "false"}, {Key: "bt-seed-unverified", Value: "true"},
 				{Key: "check-integrity", Value: "false"}, {Key: "max-connection-per-server", Value: "3"},
 				{Key: "out", Value: "old-name"}, {Key: "future-native-option", Value: "preserved"},
+				{Key: "seed-time", Value: "60"},
 			}
 			if input == "magnet" {
 				block.SetOption("bt-metadata-only", "false")
@@ -149,6 +151,7 @@ func TestStartupSavedOptionsPreserveTuningAndOverrideManagedPolicy(t *testing.T)
 				"gid": job.Execution.GID, "pause": "false", "bt-metadata-only": "false",
 				"bt-save-metadata": "false", "bt-seed-unverified": "false", "check-integrity": "false",
 				"max-connection-per-server": "3", "future-native-option": "preserved", "out": "old-name",
+				"seed-time": "60",
 			}
 			switch input {
 			case "HTTP":
@@ -157,6 +160,7 @@ func TestStartupSavedOptionsPreserveTuningAndOverrideManagedPolicy(t *testing.T)
 				want["bt-metadata-only"], want["bt-save-metadata"] = "true", "true"
 			case "retained torrent":
 				want["check-integrity"] = "true"
+				want["seed-time"] = "0"
 			}
 			assertSessionOptions(t, *result.StartupBlock, want)
 			if !reflect.DeepEqual(block, before) {

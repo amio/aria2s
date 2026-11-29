@@ -75,6 +75,8 @@ adding a new service layer.
 
 - Staged native executions keep `force-save=true`, keep control files, disable
   unverified seeding, and never overwrite existing payload bytes.
+- Staged payload torrents use `seed-time=0` for both live submissions and
+  startup replay. The final seed inherits the user-configured seed time.
 - Missing torrent control state beside staged data requires aria2 piece-hash
   verification before the payload can be published.
 - Publication remains one guarded same-filesystem rename under the existing
@@ -235,6 +237,11 @@ seeds. A completed transfer that resolves to torrent descriptor or magnet
 metadata is not published: reconciliation retains the validated metainfo,
 retires that binding, allocates a new transfer GID, and starts the torrent
 payload in the same staging directory.
+
+The completion hook can observe a verified staging torrent as either an active
+seeder or a stopped `complete` result. It retries a pending completion observation
+or transient RPC failure within a bounded window. Each attempt locks the job and
+validates the original execution binding or resumes its prepared publication.
 
 Natural seed completion updates activity intent to stopped and retires the seed
 binding. A stopped seed may remain paused with its binding; Resume reuses it.

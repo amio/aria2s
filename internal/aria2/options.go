@@ -3,8 +3,7 @@ package aria2
 import "strconv"
 
 // AddOptions carries native per-task overrides for RPC additions and session
-// replay. Nil booleans preserve aria2 defaults or an existing session option;
-// non-nil values explicitly override both true and false.
+// replay. Nil pointers preserve aria2 defaults or an existing session option.
 type AddOptions struct {
 	Dir               string
 	GID               string
@@ -16,6 +15,7 @@ type AddOptions struct {
 	MetadataOnly      *bool
 	SaveMetadata      *bool
 	SeedUnverified    *bool
+	SeedTime          *int
 	CheckIntegrity    *bool
 	ForceSave         *bool
 	RemoveControlFile *bool
@@ -45,6 +45,9 @@ func (opts AddOptions) values() map[string]string {
 		if value != nil {
 			values[key] = strconv.FormatBool(*value)
 		}
+	}
+	if opts.SeedTime != nil {
+		values["seed-time"] = strconv.Itoa(*opts.SeedTime)
 	}
 	return values
 }
