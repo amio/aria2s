@@ -6,7 +6,7 @@ export GOCACHE
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test release-patch release-minor release-major
+.PHONY: help build test version
 
 help: ## Show available development commands
 	@printf "Usage: make <target>\n\nTargets:\n"
@@ -27,16 +27,15 @@ test: ## Run the full Go test suite
 LATEST_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 CUR_VER    := $(or $(LATEST_TAG),0.0.0)
 
-release-patch: ## Bump patch version and push tag (0.0.x)
-	@$(MAKE) _bump KIND=patch
+ifneq ($(filter version,$(MAKECMDGOALS)),)
+ifneq ($(MAKECMDGOALS),version $(filter patch minor major,$(word 2,$(MAKECMDGOALS))))
+$(error Usage: make version patch|minor|major)
+endif
+.PHONY: patch minor major
+patch minor major: ; @:
+endif
 
-release-minor: ## Bump minor version and push tag (0.x.0)
-	@$(MAKE) _bump KIND=minor
-
-release-major: ## Bump major version and push tag (x.0.0)
-	@$(MAKE) _bump KIND=major
-
-_bump:
+version: ## Bump version and push tag (make version patch|minor|major)
 	@case "$(CUR_VER)" in \
 	  *.*.*) ;; \
 	  *) echo "error: unexpected version format: $(CUR_VER)"; exit 1 ;; \
@@ -44,11 +43,10 @@ _bump:
 	@MAJOR=$$(echo $(CUR_VER) | cut -d. -f1); \
 	MINOR=$$(echo $(CUR_VER) | cut -d. -f2); \
 	PATCH=$$(echo $(CUR_VER) | cut -d. -f3); \
-	case "$(KIND)" in \
+	case "$(word 2,$(MAKECMDGOALS))" in \
 	  major) MAJOR=$$((MAJOR + 1)); MINOR=0; PATCH=0 ;; \
 	  minor) MINOR=$$((MINOR + 1)); PATCH=0 ;; \
 	  patch) PATCH=$$((PATCH + 1)) ;; \
-	  *) echo "error: unknown kind $(KIND)"; exit 1 ;; \
 	esac; \
 	NEW="$${MAJOR}.$${MINOR}.$${PATCH}"; \
 	echo "  $(CUR_VER)  →  v$${NEW}"; \
